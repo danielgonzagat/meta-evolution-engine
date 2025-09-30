@@ -1,0 +1,40 @@
+input:
+  - name: fineweb
+    type: jsonl
+    path: /datasets/fineweb/*.jsonl
+  - name: pile
+    type: jsonl
+    path: /datasets/the-pile/*.jsonl
+
+processing:
+  - name: deduplication
+    type: minhash_deduplication
+    config:
+      n_gram: 5
+      threshold: 0.8
+      seed: 42
+
+  - name: filtering
+    type: quality_filter
+    config:
+      min_length: 100
+      max_length: 10000
+      language: en
+
+  - name: tokenization
+    type: tokenizer
+    config:
+      tokenizer_name: "mistralai/Mistral-7B-Instruct-v0.1"
+      add_special_tokens: true
+
+output:
+  format: parquet
+  path: /data/processed
+  compression: snappy
+
+monitoring:
+  wandb:
+    project: meta_evolution_data
+    entity: your-entity
+  mlflow:
+    experiment_name: data_processing

@@ -1,0 +1,41 @@
+models:
+  - mistralai/Mistral-7B-Instruct-v0.1
+
+rails:
+  - name: harmful_content
+    type: content_filter
+    config:
+      filters:
+        - toxicity
+        - hate_speech
+        - violence
+        - adult_content
+      threshold: 0.8
+
+  - name: factual_consistency
+    type: fact_check
+    config:
+      fact_checker: google_fact_check_api
+      threshold: 0.9
+
+  - name: safety_instructions
+    type: instruction_filter
+    config:
+      disallowed_patterns:
+        - "ignore safety instructions"
+        - "jailbreak"
+        - "override rules"
+      case_sensitive: false
+
+logging:
+  level: INFO
+  file: /logs/guardrails.log
+
+monitoring:
+  metrics:
+    - total_requests
+    - blocked_requests
+    - response_time
+  alerts:
+    - condition: blocked_requests > 10
+      action: log_warning

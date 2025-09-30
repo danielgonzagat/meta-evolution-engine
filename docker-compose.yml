@@ -1,0 +1,187 @@
+version: '3.8'
+
+services:
+  # LLM Serving with vLLM
+  vllm:
+    image: vllm/vllm-openai:latest
+    ports:
+      - "8000:8000"
+    volumes:
+      - ./models:/models
+      - ./data:/data
+    environment:
+      - MODEL_NAME=mistralai/Mistral-7B-Instruct-v0.1
+      - GPU_MEMORY_UTILIZATION=0.9
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8000/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+
+  # Vector Database (Milvus)
+  milvus-etcd:
+    container_name: milvus-etcd
+    image: quay.io/coreos/etcd:v3.5.5
+    environment:
+      - ETCD_AUTO_COMPACTION_MODE=revision
+      - ETCD_AUTO_COMPACTION_RETENTION=1000
+      - ETCD_QUOTA_BACKEND_BYTES=4294967296
+      - ETCD_SNAPSHOT_COUNT=50000
+    volumes:
+      - ./milvus/etcd:/etcd
+    command: etcd -advertise-client-urls=http://127.0.0.1:2379 -listen-client-urls http://0.0.0.0:2379 --data-dir /etcd
+    healthcheck:
+      test: ["CMD", "etcdctl", "endpoint", "health"]
+      interval: 30s
+      timeout: 20s
+      retries: 3
+
+  milvus-minio:
+    container_name: milvus-minio
+    image: minio/minio:RELEASE.2023-03-20T20-16-18Z
+    environment:
+      MINIO_ACCESS_KEY: minioadmin
+      MINIO_SECRET_KEY: minioadmin
+    ports:
+      - "9001:9001"
+      - "9000:9000"
+    volumes:
+      - ./milvus/minio:/minio_data
+    command: minio server /minio_data --console-address ":9001"
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:9000/minio/health/live"]
+      interval: 30s
+      timeout: 20s
+      retries: 3
+
+  milvus-standalone:
+    container_name: milvus-standalone
+    image: milvusdb/milvus:v2.3.0
+    command: ["milvus", "run", "standalone"]
+    environment:
+      ETCD_ENDPOINTS: milvus-etcd:2379
+      MINIO_ADDRESS: milvus-minio:9000
+    volumes:
+      - ./milvus/milvus:/var/lib/milvus
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:9091/healthz"]
+      interval: 30s
+      start_period: 90s
+      timeout: 20s
+      retries: 3
+    ports:
+      - "19530:19530"
+      - "9091:9091"
+    depends_on:
+      - "milvus-etcd"
+      - "milvus-minio"
+
+  # MLflow Tracking Server
+  mlflow:
+    image: ghcr.io/mlflow/mlflow:latest
+    ports:
+      - "5000:5000"
+    environment:
+      - MLFLOW_TRACKING_URI=http://localhost:5000
+    volumes:
+      - ./mlruns:/mlruns
+      - ./mlartifacts:/mlartifacts
+    command: mlflow server --host 0.0.0.0 --port 5000 --backend-store-uri file:///mlruns --artifacts-destination file:///mlartifacts
+
+  # Meta Evolution Engine Core
+  meta-engine:
+    build: .
+    ports:
+      - "8080:8080"
+    volumes:
+      - .:/app
+      - ./logs:/logs
+    environment:
+      - OPENAI_API_KEY=${OPENAI_API_KEY}
+      - VLLM_ENDPOINT=http://vllm:8000
+      - MILVUS_ENDPOINT=http://milvus-standalone:19530
+      - MLFLOW_TRACKING_URI=http://mlflow:5000
+    depends_on:
+      vllm:
+        condition: service_healthy
+      milvus-standalone:
+        condition: service_healthy
+      mlflow:
+        condition: service_started
+    command: python meta_evolution_engine.py
+
+  # Auto-Modification Agent (SWE-agent)
+  swe-agent:
+    build: ./swe-agent
+    volumes:
+      - .:/workspace
+      - ./swe-logs:/logs
+    environment:
+      - MODEL_API=http://vllm:8000
+      - WORKSPACE=/workspace
+    depends_on:
+      - vllm
+    command: python run.py --config config/default.yaml
+
+  # Data Pipeline (Dolma)
+  data-pipeline:
+    build: ./data-pipeline
+    volumes:
+      - ./data:/data
+      - ./datasets:/datasets
+    environment:
+      - DOLMA_CONFIG=config.yaml
+    command: python -m dolma.process
+
+  # Guardrails Service
+  guardrails:
+    build: ./guardrails
+    ports:
+      - "8001:8001"
+    environment:
+      - GUARDRAILS_CONFIG=config.yaml
+    volumes:
+      - ./guardrails-config:/config
+    command: guardrails serve --host 0.0.0.0 --port 8001
+
+  # Monitoring (Langfuse)
+  langfuse:
+    image: langfuse/langfuse:latest
+    ports:
+      - "3000:3000"
+    environment:
+      - DATABASE_URL=postgresql://user:password@postgres:5432/langfuse
+      - NEXTAUTH_SECRET=your-secret
+      - NEXTAUTH_URL=http://localhost:3000
+    depends_on:
+      - postgres
+
+  postgres:
+    image: postgres:15
+    environment:
+      POSTGRES_USER: user
+      POSTGRES_PASSWORD: password
+      POSTGRES_DB: langfuse
+    volumes:
+      - ./postgres-data:/var/lib/postgresql/data
+    ports:
+      - "5432:5432"
+
+volumes:
+  milvus-etcd:
+  milvus-minio:
+  milvus-milvus:
+  postgres-data:
+  mlruns:
+  mlartifacts:
+
+networks:
+  default:
+    driver: bridge
